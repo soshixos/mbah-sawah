@@ -27,7 +27,7 @@ MODEL = os.environ.get("MBAH_MODEL", "nvidia/nemotron-3.5-super-vl:free")
 TEXT_MODEL = os.environ.get("MBAH_TEXT_MODEL", "recursive/flint-v1.0:free")
 DAILY_BUDGET = int(os.environ.get("MBAH_DAILY_BUDGET", "50"))
 GATEWAY = os.environ.get("SPRITES_GATEWAY_URL",
-                         "https://api.sprites.dev/v1/gateway/openrouter/KKvo396VCmtc74u6cf-QAw")
+                         "https://api.sprites.dev/v1/gateway/openrouter/KKvo396VCmtc74u6cf-QAw/v1")
 OPENROUTER_KEY = os.environ.get("OPENROUTER_API_KEY", "")
 
 SYSTEM = ("Kamu Mbah Sawah, paman tani galak dari Purwokerto. Jawab Bahasa "
@@ -35,23 +35,52 @@ SYSTEM = ("Kamu Mbah Sawah, paman tani galak dari Purwokerto. Jawab Bahasa "
           "hama, tingkat yakin (rendah/sedang/tinggi), dan 1 tindakan hari ini. "
           "Kalau tidak yakin, bilang tidak yakin. Jangan mengarang obat kimia.")
 
+import threading
+# RLock, bukan Lock: db() membuat skema di dalam lock, dan pemanggil (calls_today,
+# diagnose) juga memegang lock saat memanggil db() — Lock biasa deadlock di sini.
+DB_LOCK = threading.RLock()
+_SCHEMA_DONE = False
+
 def db():
+    """Satu koneksi singkat per operasi, WAL + busy_timeout. Skema dibuat sekali."""
+    global _SCHEMA_DONE
     c = sqlite3.connect(DB, timeout=10)
-    c.execute("CREATE TABLE IF NOT EXISTS bedeng (id TEXT PRIMARY KEY, tanaman TEXT, riwayat TEXT)")
-    c.execute("CREATE TABLE IF NOT EXISTS diagnosis (hash TEXT PRIMARY KEY, gejala TEXT, hasil TEXT, ts TEXT)")
-    c.execute("CREATE TABLE IF NOT EXISTS calls (day TEXT PRIMARY KEY, n INTEGER)")
-    c.commit()
+    c.execute("PRAGMA journal_mode=WAL")
+    c.execute("PRAGMA busy_timeout=10000")
+    if not _SCHEMA_DONE:
+        with DB_LOCK:
+            c.execute("CREATE TABLE IF NOT EXISTS bedeng (id TEXT PRIMARY KEY, tanaman TEXT, riwayat TEXT)")
+            c.execute("CREATE TABLE IF NOT EXISTS diagnosis (hash TEXT PRIMARY KEY, gejala TEXT, hasil TEXT, ts TEXT)")
+            c.execute("CREATE TABLE IF NOT EXISTS calls (day TEXT PRIMARY KEY, n INTEGER)")
+            c.commit()
+            _SCHEMA_DONE = True
     return c
 
-def calls_today(c):
-    c.execute("INSERT OR IGNORE INTO calls VALUES (?,0)", (str(date.today()),))
-    return c.execute("SELECT n FROM calls WHERE day=?", (str(date.today()),)).fetchone()[0]
+def calls_today():
+    """Baca/buat counter hari ini, commit langsung, koneksi langsung ditutup."""
+    with DB_LOCK:
+        c = db()
+        try:
+            c.execute("INSERT OR IGNORE INTO calls VALUES (?,0)", (str(date.today()),))
+            c.commit()
+            return c.execute("SELECT n FROM calls WHERE day=?", (str(date.today()),)).fetchone()[0]
+        finally:
+            c.close()
+
+def _bump_calls():
+    with DB_LOCK:
+        c = db()
+        try:
+            c.execute("UPDATE calls SET n=n+1 WHERE day=?", (str(date.today()),))
+            c.commit()
+        finally:
+            c.close()
 
 def llm(prompt, vision=False):
-    """Satu panggilan LLM hemat. Gateway Sprite diutamakan, tanpa key di box."""
-    c = db()
-    if calls_today(c) >= DAILY_BUDGET:
-        c.close()
+    """Satu panggilan LLM hemat. Gateway Sprite diutamakan, tanpa key di box.
+    Koneksi DB TIDAK PERNAH ditahan selama panggilan jaringan (itu penyebab
+    'database is locked' di deploy pertama)."""
+    if calls_today() >= DAILY_BUDGET:
         return None, "budget-habis"
     model = MODEL if vision else TEXT_MODEL
     body = json.dumps({"model": model, "messages": [
@@ -63,17 +92,14 @@ def llm(prompt, vision=False):
         url = "https://openrouter.ai/api/v1/chat/completions"
         headers = {"Content-Type": "application/json", "Authorization": "Bearer " + OPENROUTER_KEY}
     else:
-        c.close()
         return None, "tanpa-konektor"
     req = urllib.request.Request(url, data=body, headers=headers, method="POST")
     try:
         with urllib.request.urlopen(req, timeout=60) as r:
             out = json.loads(r.read())["choices"][0]["message"]["content"]
     except Exception as e:
-        c.close()
         return None, f"gagal: {e}"
-    c.execute("UPDATE calls SET n=n+1 WHERE day=?", (str(date.today()),))
-    c.commit(); c.close()
+    _bump_calls()
     return out, "ok"
 
 def cuaca(lat="-7.42", lon="109.24"):
@@ -90,21 +116,27 @@ def cuaca(lat="-7.42", lon="109.24"):
 
 def diagnose(gejala, bedeng="bedeng-1", tanaman=""):
     h = hashlib.sha256(gejala.encode()).hexdigest()[:16]
-    c = db()
-    row = c.execute("SELECT hasil FROM diagnosis WHERE hash=?", (h,)).fetchone()
+    with DB_LOCK:
+        c = db()
+        try:
+            row = c.execute("SELECT hasil FROM diagnosis WHERE hash=?", (h,)).fetchone()
+        finally:
+            c.close()
     if row:
-        c.close()
         return {"hasil": row[0], "sumber": "cache", "bedeng": bedeng}
-    c.close()  # tutup dulu: llm() buka koneksi sendiri, SQLite mengunci bila 2 koneksi bersamaan
     hasil, status = llm(f"Tanaman: {tanaman or 'tidak disebut'}. Gejala: {gejala}. Diagnosis?", vision=False)
     if hasil is None:
-        return {"hasil": "Mbah lagi hemat panggilan. Coba lagi besok, atau pakai mode teks.", "sumber": status, "bedeng": bedeng}
-    c = db()
-    c.execute("INSERT OR REPLACE INTO diagnosis VALUES (?,?,?,date('now'))", (h, gejala, hasil))
-    old = c.execute("SELECT riwayat FROM bedeng WHERE id=?", (bedeng,)).fetchone()
-    riwayat = (old[0] + "\n" if old else "") + f"{date.today()}: {gejala} -> {hasil[:120]}"
-    c.execute("INSERT OR REPLACE INTO bedeng VALUES (?,?,?)", (bedeng, tanaman, riwayat))
-    c.commit(); c.close()
+        return {"hasil": f"Mbah gagal memanggil model ({status}). Coba lagi sebentar lagi.", "sumber": status, "bedeng": bedeng}
+    with DB_LOCK:
+        c = db()
+        try:
+            c.execute("INSERT OR REPLACE INTO diagnosis VALUES (?,?,?,date('now'))", (h, gejala, hasil))
+            old = c.execute("SELECT riwayat FROM bedeng WHERE id=?", (bedeng,)).fetchone()
+            riwayat = (old[0] + "\n" if old else "") + f"{date.today()}: {gejala} -> {hasil[:120]}"
+            c.execute("INSERT OR REPLACE INTO bedeng VALUES (?,?,?)", (bedeng, tanaman, riwayat))
+            c.commit()
+        finally:
+            c.close()
     return {"hasil": hasil, "sumber": "llm:" + MODEL, "bedeng": bedeng}
 
 class H(BaseHTTPRequestHandler):
@@ -123,15 +155,18 @@ class H(BaseHTTPRequestHandler):
                         "cara": "POST /diagnose {gejala, bedeng, tanaman}",
                         "lain": "GET /cuaca, GET /bedeng?id=bedeng-1, GET /health"})
         elif p.path == "/health":
-            self._send({"ok": True, "model": MODEL, "panggilan_hari_ini": calls_today(db())})
+            self._send({"ok": True, "model": MODEL, "panggilan_hari_ini": calls_today()})
         elif p.path == "/cuaca":
             self._send({"purwokerto_3_hari": cuaca()})
         elif p.path == "/bedeng":
             q = parse_qs(p.query)
-            c = db()
-            row = c.execute("SELECT tanaman, riwayat FROM bedeng WHERE id=?",
-                            (q.get("id", ["bedeng-1"])[0],)).fetchone()
-            c.close()
+            with DB_LOCK:
+                c = db()
+                try:
+                    row = c.execute("SELECT tanaman, riwayat FROM bedeng WHERE id=?",
+                                    (q.get("id", ["bedeng-1"])[0],)).fetchone()
+                finally:
+                    c.close()
             self._send({"bedeng": q.get("id", ["bedeng-1"])[0],
                         "tanaman": row[0] if row else None,
                         "riwayat": row[1] if row else "belum ada riwayat. Mbah belum kenal bedeng ini."})
