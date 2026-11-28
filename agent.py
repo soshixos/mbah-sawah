@@ -139,6 +139,25 @@ def diagnose(gejala, bedeng="bedeng-1", tanaman=""):
             c.close()
     return {"hasil": hasil, "sumber": "llm:" + MODEL, "bedeng": bedeng}
 
+HTML_PAGE = """<!DOCTYPE html><html lang="id"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Mbah Sawah — Paman Tani di Sprite</title>
+<style>body{font-family:system-ui,sans-serif;max-width:640px;margin:0 auto;padding:24px 16px;background:#f6fbf3;color:#1c2b16}h1{font-size:28px;margin:0}h1 span{font-size:15px;color:#4a7c3a}p{color:#43563c}label{display:block;margin:12px 0 4px;font-weight:600}input,textarea{width:100%;padding:10px;border:1px solid #b9d3a8;border-radius:8px;font:inherit;box-sizing:border-box}button{margin-top:14px;padding:12px 20px;background:#2e7d32;color:#fff;border:0;border-radius:8px;font:inherit;cursor:pointer}button:disabled{opacity:.5}#hasil{white-space:pre-wrap;background:#fff;border:1px solid #b9d3a8;border-radius:8px;padding:14px;margin-top:16px;min-height:60px}.contoh button{margin:4px 4px 0 0;padding:6px 10px;background:#e8f3e2;color:#2e7d32;border:1px solid #b9d3a8;font-size:14px}small{color:#6b7f60}a{color:#2e7d32}</style></head>
+<body><h1>🌾 Mbah Sawah <span>— paman tani galak di Fly.io Sprite</span></h1>
+<p>Ceritakan gejala tanamanmu, Mbah mendiagnosis, mengingat tiap bedeng, dan menagih panen dengan bukti.</p>
+<form id="f"><label>Tanaman <input name="tanaman" value="cabai"></label>
+<label>Bedeng <input name="bedeng" value="bedeng-2"></label>
+<label>Gejala <textarea name="gejala" rows="3">daun cabai keriting dan menguning</textarea></label>
+<button type="submit">Tanya Mbah</button></form>
+<div class="contoh"><button onclick="isi('tomat','bedeng-3','daun tomat bercak coklat')">tomat bercak</button>
+<button onclick="isi('padi','bedeng-1','daun padi menguning di ujung')">padi menguning</button>
+<button onclick="isi('cabai','bedeng-2','daun cabai keriting dan menguning')">cabai keriting</button></div>
+<div id="hasil">Jawaban Mbah muncul di sini.</div>
+<p><small><a href="/cuaca">Cuaca Purwokerto 3 hari</a> · <a href="/bedeng?id=bedeng-2">Riwayat bedeng-2</a> · <a href="/health?format=json">Health</a> · <a href="https://github.com/soshixos/mbah-sawah">Kode di GitHub</a> · API JSON: tambah ?format=json</small></p>
+<script>function isi(t,b,g){document.querySelector('[name=tanaman]').value=t;document.querySelector('[name=bedeng]').value=b;document.querySelector('[name=gejala]').value=g;}
+document.getElementById('f').addEventListener('submit',async e=>{e.preventDefault();const h=document.getElementById('hasil');const b=e.target.querySelector('button');b.disabled=true;h.textContent='Mbah lagi mikir...';const d={tanaman:e.target.tanaman.value,bedeng:e.target.bedeng.value,gejala:e.target.gejala.value};try{const r=await fetch('/diagnose',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(d)});const j=await r.json();h.textContent=j.hasil+'\n\n(Sumber: '+j.sumber+')';}catch(err){h.textContent='Gagal menghubungi Mbah: '+err;}b.disabled=false;});</script>
+</body></html>"""
+
 class H(BaseHTTPRequestHandler):
     def _send(self, obj, code=200):
         b = json.dumps(obj, ensure_ascii=False).encode()
@@ -148,12 +167,24 @@ class H(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(b)
 
+    def _send_html(self):
+        b = HTML_PAGE.encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(b)))
+        self.end_headers()
+        self.wfile.write(b)
+
     def do_GET(self):
         p = urlparse(self.path)
+        q = parse_qs(p.query)
         if p.path == "/":
-            self._send({"agent": "Mbah Sawah", "sprite": True,
-                        "cara": "POST /diagnose {gejala, bedeng, tanaman}",
-                        "lain": "GET /cuaca, GET /bedeng?id=bedeng-1, GET /health"})
+            if "application/json" in self.headers.get("Accept", "") or q.get("format") == ["json"]:
+                self._send({"agent": "Mbah Sawah", "sprite": True,
+                            "cara": "POST /diagnose {gejala, bedeng, tanaman}",
+                            "lain": "GET /cuaca, GET /bedeng?id=bedeng-1, GET /health"})
+            else:
+                self._send_html()
         elif p.path == "/health":
             self._send({"ok": True, "model": MODEL, "panggilan_hari_ini": calls_today()})
         elif p.path == "/cuaca":
