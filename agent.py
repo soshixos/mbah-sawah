@@ -26,7 +26,8 @@ DB = os.environ.get("MBAH_DB", "mbah-sawah.db")
 MODEL = os.environ.get("MBAH_MODEL", "nvidia/nemotron-3.5-super-vl:free")
 TEXT_MODEL = os.environ.get("MBAH_TEXT_MODEL", "recursive/flint-v1.0:free")
 DAILY_BUDGET = int(os.environ.get("MBAH_DAILY_BUDGET", "50"))
-GATEWAY = os.environ.get("SPRITES_GATEWAY_URL", "")  # .../gateway/openrouter/<conn>
+GATEWAY = os.environ.get("SPRITES_GATEWAY_URL",
+                         "https://api.sprites.dev/v1/gateway/openrouter/KKvo396VCmtc74u6cf-QAw")
 OPENROUTER_KEY = os.environ.get("OPENROUTER_API_KEY", "")
 
 SYSTEM = ("Kamu Mbah Sawah, paman tani galak dari Purwokerto. Jawab Bahasa "
